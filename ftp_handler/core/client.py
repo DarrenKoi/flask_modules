@@ -27,10 +27,11 @@ report to absorb them here, and a single-server caller wants the real exception.
 import fnmatch
 import re
 import secrets
+import socket
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, tzinfo
-from ftplib import FTP, error_perm, error_temp
+from ftplib import FTP, error_perm, error_reply, error_temp
 from io import BytesIO
 
 # Shared NLST normalization lives in core.listing so single-server and fan-out
@@ -427,6 +428,74 @@ class FtpClient:
             self._discard()
             raise
         return buf.getvalue()
+
+    def read_range(
+        self,
+        remote_path: str,
+        offset: int,
+        length: int,
+        *,
+        deadline: float | None = None,
+    ) -> bytes:
+        """Fetch up to ``length`` bytes from ``offset`` (REST + RETR).
+
+        For a file too large to fetch whole. Only ``length`` bytes are read;
+        the data connection is then closed on a server that is still sending.
+        Fewer bytes come back only at end of file. A server without REST raises
+        ``error_perm`` -- there is no fallback to a full download. Passive mode
+        only.
+        """
+        if offset < 0 or length <= 0:
+            raise ValueError(f"bad range: offset={offset} length={length}")
+        if self._ftp is None:  # discarded by an earlier range read or limit
+            self.__enter__()
+        ftp = self._ftp
+        started = time.monotonic()
+        buf = bytearray()
+        try:
+            ftp.voidcmd("TYPE I")
+            # By hand rather than transfercmd(rest=...), which takes any
+            # non-error answer to REST: without a real 350 the server would send
+            # the start of the file. REST goes right before RETR because some
+            # servers forget it at any command in between, PASV included.
+            with socket.create_connection(
+                ftp.makepasv(), ftp.timeout, source_address=ftp.source_address
+            ) as conn:
+                for command, expected in ((f"REST {offset}", "350"), (f"RETR {remote_path}", "1")):
+                    reply = ftp.sendcmd(command)
+                    if not reply.startswith(expected):
+                        raise error_reply(reply)
+                while len(buf) < length:
+                    _check_deadline(started, deadline, remote_path)
+                    chunk = conn.recv(min(64 * 1024, length - len(buf)))
+                    if not chunk:
+                        break
+                    buf += chunk
+        except (error_perm, error_temp):
+            raise  # a refusal: the control channel is still in step
+        except BaseException:
+            self._discard()
+            raise
+        if len(buf) < length:  # end of file: an ordinary finished transfer
+            try:
+                ftp.voidresp()
+            except BaseException:
+                self._discard()
+                raise
+            return bytes(buf)
+        # We hung up on a server that may still be sending. It answers once
+        # (426, or 226 if it was done) or twice (426, then 226); a NOOP shows
+        # which, because its own reply comes last.
+        try:
+            try:
+                ftp.getresp()
+            except (error_perm, error_temp):
+                pass
+            if ftp.sendcmd("NOOP").startswith("226"):
+                ftp.getresp()
+        except Exception:
+            self._discard()  # out of step; the next call reconnects
+        return bytes(buf)
 
     def upload(self, remote_path: str, data: bytes) -> None:
         """Store ``data`` at ``remote_path`` (STOR), overwriting if it exists."""
